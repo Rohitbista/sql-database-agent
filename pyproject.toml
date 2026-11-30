@@ -1,0 +1,20 @@
+[project]
+name = "sql-database-agent"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Rohitbista", email = "114638542+Rohitbista@users.noreply.github.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi[standard]>=0.165.0",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+sql-database-agent = "sql_database_agent.app.server:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
