@@ -9,7 +9,6 @@ engine = create_async_engine(settings.database_url, pool_pre_ping=True)
 # expire_on_commit=False avoids lazy-load errors after commit in async code
 AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
-
 async def get_session() -> AsyncIterator[AsyncSession]:
     """FastAPI dependency: one session per request."""
     async with AsyncSessionLocal() as session:

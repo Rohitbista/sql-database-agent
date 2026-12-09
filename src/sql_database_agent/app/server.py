@@ -7,7 +7,7 @@ from fastapi import FastAPI
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
 
-from sql_database_agent.app.routes import auth, databases, llm_settings
+from sql_database_agent.app.routes import auth, databases, llm_settings, conversations
 from sql_database_agent.config.settings import settings
 from sql_database_agent.database.session import engine
 
@@ -34,6 +34,7 @@ if settings.cors_origins:
 app.include_router(auth.router)
 app.include_router(llm_settings.router)
 app.include_router(databases.router)
+app.include_router(conversations.router)
 
 @app.get("/", tags=["meta"])
 async def root():

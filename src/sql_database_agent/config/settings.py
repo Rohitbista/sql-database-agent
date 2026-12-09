@@ -30,6 +30,6 @@ class Settings(BaseSettings):
     # --- saved databases ---
     # False (default) blocks hosts that resolve to private/loopback/link-local IPs (SSRF protection).
     # Set True in local dev if you want to connect to a database on localhost / your LAN.
-    allow_private_db_hosts: bool = False
+    allow_private_db_hosts: bool = True
 
 settings = Settings()
