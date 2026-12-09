@@ -6,10 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
+import math
+import re
 import socket
 import ssl
 import time
+import uuid
 from dataclasses import dataclass
+from datetime import date, datetime, time as dt_time, timedelta
+from decimal import Decimal
 
 from sqlalchemy import URL, inspect, text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
@@ -21,10 +27,21 @@ CONNECT_TIMEOUT_SECONDS = 10
 TEST_TIMEOUT_SECONDS = 20
 INTROSPECT_TIMEOUT_SECONDS = 60
 MAX_TABLES = 300  # cap the snapshot so it still fits an LLM prompt later
+MAX_CELL_CHARS = 2000
+QUERY_OVERHEAD_SECONDS = 15  # connect + session setup, on top of the per-query timeout
 
 
 class TargetDBError(Exception):
     """Message is safe to show to the user."""
+
+
+class QueryExecutionError(Exception):
+    """The user's database rejected or aborted OUR query (as opposed to TargetDBError: couldn't connect).
+    Message is safe to show and is fed back to the LLM so it can fix the SQL. kind: "error" | "timeout"."""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass(frozen=True)
@@ -43,6 +60,14 @@ class ConnectionParams:
 class TestResult:
     server_version: str
     latency_ms: int
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    columns: list[dict]       # [{"name": str, "type": str}]
+    rows: list[list]          # JSON-safe values, at most row_limit rows
+    truncated: bool           # the query produced more than row_limit rows
+    duration_ms: int
 
 
 def default_schemas(dialect: str, database_name: str) -> list[str]:
@@ -134,7 +159,7 @@ async def _with_connection(p: ConnectionParams, work, timeout: int):
 
     try:
         return await asyncio.wait_for(runner(), timeout)
-    except TargetDBError:
+    except (TargetDBError, QueryExecutionError):
         raise
     except TimeoutError:  # asyncio.TimeoutError is an alias on Python 3.11+
         raise TargetDBError(f"Timed out connecting to {p.host}:{p.port}.")
@@ -194,3 +219,97 @@ async def introspect(p: ConnectionParams, schemas: list[str]) -> dict:
         return await conn.run_sync(_inspect_sync, schemas, MAX_TABLES)
 
     return await _with_connection(p, work, INTROSPECT_TIMEOUT_SECONDS)
+
+
+# ───────────── running the agent's SQL ─────────────
+
+def _quote_pg_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+async def _enter_read_only(conn: AsyncConnection, p: ConnectionParams, schemas: list[str]) -> None:
+    """Server-side guard in addition to the static SQL validator: even a query that slips past it can't write."""
+    timeout_ms = p.query_timeout_seconds * 1000
+    if p.dialect == "postgresql":
+        # Must be the first statements of the transaction. SET LOCAL ends with the transaction.
+        await conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+        await conn.exec_driver_sql(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+        if schemas:
+            await conn.exec_driver_sql("SET LOCAL search_path TO " + ", ".join(_quote_pg_ident(s) for s in schemas))
+    else:
+        # MySQL applies SET SESSION TRANSACTION to the NEXT transaction, so end the implicit one first.
+        await conn.exec_driver_sql("SET SESSION TRANSACTION READ ONLY")
+        await conn.exec_driver_sql(f"SET SESSION MAX_EXECUTION_TIME = {int(timeout_ms)}")
+        await conn.commit()
+
+
+def _json_safe(v, depth: int = 0):
+    if v is None or isinstance(v, bool) or isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        return v if len(v) <= MAX_CELL_CHARS else v[:MAX_CELL_CHARS] + "…"
+    if isinstance(v, float):
+        return v if math.isfinite(v) else str(v)
+    if isinstance(v, Decimal):
+        return float(v) if v.is_finite() else str(v)
+    if isinstance(v, (datetime, date, dt_time)):
+        return v.isoformat()
+    if isinstance(v, timedelta):
+        return str(v)
+    if isinstance(v, uuid.UUID):
+        return str(v)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        b = bytes(v)
+        return "\\x" + b[:32].hex() + ("…" if len(b) > 32 else "")
+    if isinstance(v, (list, tuple, set)) and depth < 4:
+        return [_json_safe(x, depth + 1) for x in v]
+    if isinstance(v, dict) and depth < 4:
+        return {str(k): _json_safe(x, depth + 1) for k, x in v.items()}
+    return _json_safe(str(v), depth)
+
+
+def _query_error(exc: Exception, p: ConnectionParams) -> QueryExecutionError:
+    orig = getattr(exc, "orig", None) or exc
+    raw = (str(orig).splitlines() or [""])[0]
+    raw = re.sub(r"^<class '[^']+'>:\s*", "", raw)
+    low = raw.lower()
+    if ("statement timeout" in low or "canceling statement" in low
+            or "maximum statement execution time" in low or "max_execution_time" in low):
+        return QueryExecutionError("timeout", f"The query exceeded the {p.query_timeout_seconds}s time limit.")
+    if p.password:
+        raw = raw.replace(p.password, "***")
+    return QueryExecutionError("error", raw[:500] or type(orig).__name__)
+
+
+async def execute_readonly(p: ConnectionParams, sql: str, *, row_limit: int, schemas: list[str]) -> QueryResult:
+    """Run ONE already-validated SELECT. Raises QueryExecutionError if the DB rejects/aborts it,
+    TargetDBError if the database can't be reached."""
+    async def work(conn: AsyncConnection) -> QueryResult:
+        await _enter_read_only(conn, p, schemas)
+        started = time.perf_counter()
+
+        async def fetch():
+            # Escape ':' so SQLAlchemy's text() doesn't read ':name' / '::int' as bind parameters.
+            result = await conn.stream(text(sql.replace(":", "\\:")))
+            try:
+                return list(result.keys()), await result.fetchmany(row_limit + 1)
+            finally:
+                await result.close()
+
+        try:
+            keys, rows = await asyncio.wait_for(fetch(), p.query_timeout_seconds)
+        except TimeoutError:
+            raise QueryExecutionError("timeout", f"The query exceeded the {p.query_timeout_seconds}s time limit.")
+        except Exception as exc:
+            raise _query_error(exc, p) from exc
+
+        truncated = len(rows) > row_limit
+        rows = rows[:row_limit]
+        columns = []
+        for i, name in enumerate(keys):
+            sample = next((r[i] for r in rows if r[i] is not None), None)
+            columns.append({"name": str(name), "type": type(sample).__name__ if sample is not None else "unknown"})
+        data = [[_json_safe(v) for v in row] for row in rows]
+        return QueryResult(columns, data, truncated, int((time.perf_counter() - started) * 1000))
+
+    return await _with_connection(p, work, p.query_timeout_seconds + QUERY_OVERHEAD_SECONDS)
